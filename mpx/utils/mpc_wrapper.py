@@ -40,6 +40,27 @@ def build_solver_step(config, cost, dynamics, hessian_approx, limited_memory):
 
         return solver_mode, solve
 
+    if solver_mode == "primal_dual_fast":
+        # optimizers.mpc with one forward pass per function and Pallas small solves (utils/gpu_sqp.py)
+        from mpx.utils import gpu_sqp
+
+        solver = partial(
+            gpu_sqp.mpc_onepass,
+            cost,
+            dynamics,
+            hessian_approx,
+            limited_memory,
+            regularization=getattr(config, "regularization", 1e-3),
+            linalg=getattr(config, "sqp_linalg", "pallas"),
+            fused_combine=getattr(config, "fused_riccati_combine", False),
+            riccati_kernel=getattr(config, "riccati_kernel", False),
+        )
+
+        def solve(reference, parameter, W, x0, X0, U0, V0):
+            return solver(reference, parameter, W, x0, X0, U0, V0)
+
+        return solver_mode, solve
+
     if solver_mode == "fddp":
         solver = partial(
             optimizers.fddp_mpc,

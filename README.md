@@ -50,6 +50,26 @@ The solver is wrapped by the `MPCControllerWrapper` class, and all the settings 
 | `eq_fddp` | ✔️ (dynamics defects) | Forwward or Inverse | Explicit or  Implicit | ✔️ | ❎ (Soft Cost barrier) |
 | `ip_primal_dual` | ✔️ | Forwward or Inverse | Explicit or  Implicit | ✔️ | ✔️ (interior point) |
 
+### Faster primal-dual step on one GPU (`solver_mode = "primal_dual_fast"`)
+
+For a single robot's MPC the GPU solve is limited by kernel launches, not arithmetic.
+[`mpx/utils/gpu_sqp.py`](mpx/utils/gpu_sqp.py) is a drop-in for the `primal_dual` step with:
+
+- one forward-mode pass over the dynamics for the defects, A and B, with the Lagrangian gradient assembled from them
+  (instead of an evaluation pass, trajax's Jacobians and a reverse-mode pass through the dynamics);
+- the Riccati recursion's small solves as Pallas kernels ([`mpx/utils/pallas_linalg.py`](mpx/utils/pallas_linalg.py))
+  instead of cuSOLVER / cuBLAS calls, which stall the GPU and cannot be recorded into a CUDA graph.
+
+Config options: `regularization` (default 1e-3), `sqp_linalg` (`"pallas"`, default, or `"lapack"`),
+`fused_riccati_combine` (default `False`; each parallel-scan combine as one kernel, experimental) and
+`riccati_kernel` (default `False`; the whole LQR step, i.e. the sequential Riccati recursion, rollout and dual update,
+as two kernels ([`mpx/utils/pallas_riccati.py`](mpx/utils/pallas_riccati.py)); experimental, NVIDIA only, not
+differentiable; for long horizons the parallel scan may still be faster). For the full gain,
+also write the dynamics' own solves (`cho_solve`, `linalg.solve`) with `pallas_linalg.spd_solve` / `solve`, and call
+`gpu_sqp.enable_cuda_graphs()` before the first JAX computation so the whole solve runs as one CUDA graph.
+On a 25-node humanoid-legs MPC ([crocoddyl_mpx_benchmark](https://github.com/5730289021-NN/crocoddyl_mpx_benchmark))
+this cut a 10-iteration solve from 100.7 to 63.9 ms on an RTX 4070 Laptop and from 66.1 to 44.7 ms on an RTX 5080.
+
 ## Installation
 
 ### Prerequisites
