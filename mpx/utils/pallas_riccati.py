@@ -23,6 +23,17 @@ Options (lqr_solve), for tuning:
              padded n×n matrices live), at the cost of more synchronization.
   unroll     False (default): a loop over the nodes, loading each node's matrices by the loop index;
              True: the loop unrolled when traced (static offsets; longer compile).
+  interpret  False (default): compile with Triton; True: Pallas interpret mode, the same kernel code run as plain
+             JAX operations (slow, any backend, no shared-memory limit). For checking the kernels' arithmetic,
+             e.g. in float64.
+
+Shared memory: the kernels are sized for GPUs with 99 KB (101,376 bytes) of shared memory per block, the limit of
+Ampere and Ada GeForce / workstation GPUs (sm_86 / sm_89: RTX A6000, RTX 4070 Laptop, ...). In float32 every variant
+fits (about half of the float64 figures below) and was checked on an RTX A6000, which has the same shared-memory and
+register limits as the RTX 4070.
+float64: compiled, the padded 64×64 float64 matrices need about 104–120 KB of shared memory per program (requested
+on an RTX A6000 for n = 37, m = 12), more than 99 KB, so it fails to launch on these GPUs with RESOURCE_EXHAUSTED;
+GPUs with more shared memory per block (A100, H100) may run it. Use interpret=True to check the float64 arithmetic.
 """
 from functools import partial
 
@@ -112,13 +123,13 @@ def _forward_kernel(K_ref, k_ref, P_ref, p_ref, A_ref, B_ref, c_ref, X_ref, U_re
     V_ref[T] = _mv(P_ref[T], x) + p_ref[T]
 
 
-def lqr_solve(Q, q, R, r, M, A, B, c, num_warps=8, precision="highest", unroll=False):
+def lqr_solve(Q, q, R, r, M, A, B, c, num_warps=8, precision="highest", unroll=False, interpret=False):
     """The LQR step of optimizers.compute_search_direction:
         K, k, P, p = tvlqr(Q, q, R, r, M, A, B, c[1:]);  dX, dU = rollout(K, k, c[0], A, B, c[1:]);
         dV = dual_lqr(dX, P, p)
     Shapes: Q (T+1, n, n), q (T+1, n), R (T, m, m), r (T, m), M (T, n, m), A (T, n, n), B (T, n, m), c (T+1, n)
     (c[0] = x0 - X[0], c[t+1] = f(X[t], U[t]) - X[t+1]). Returns dX (T+1, n), dU (T, m), dV (T+1, n), K (T, m, n).
-    num_warps, precision, unroll: see the module docstring."""
+    num_warps, precision, unroll, interpret: see the module docstring (and its float64 note)."""
     if precision not in _PRECISIONS:
         raise ValueError(f"precision must be one of {sorted(_PRECISIONS)}, got {precision!r}")
     T, n, m = A.shape[0], A.shape[1], B.shape[2]
@@ -136,10 +147,12 @@ def lqr_solve(Q, q, R, r, M, A, B, c, num_warps=8, precision="highest", unroll=F
         partial(_backward_kernel, T=T, n=n, m=m, precision=precision, unroll=unroll, dtype=dt),
         out_shape=(sds((Tp, Mp, Np), dt), sds((Tp, Mp), dt), sds((Tp, Np, Np), dt), sds((Tp, Np), dt)),
         compiler_params=params,
+        interpret=interpret,
     )(pad(Q, Tp, Np, Np), pad(q, Tp, Np), Rp, pad(r, Tp, Mp), pad(M, Tp, Np, Mp), Ap, Bp, cp)
     X, U, V = pl.pallas_call(
         partial(_forward_kernel, T=T, unroll=unroll),
         out_shape=(sds((Tp, Np), dt), sds((Tp, Mp), dt), sds((Tp, Np), dt)),
         compiler_params=params,
+        interpret=interpret,
     )(K, k, P, p, Ap, Bp, cp)
     return X[:T + 1, :n], U[:T, :m], V[:T + 1, :n], K[:T, :m, :n]
